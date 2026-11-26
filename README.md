@@ -2,7 +2,7 @@
 
 A research assistant that answers questions about financial reports, earnings releases, and economic data, citing every claim.
 
-Built with **LangChain**, **LangGraph**, **PostgreSQL + pgvector**, and **FastAPI**.
+Built with **LangChain**, **LangGraph**, **PostgreSQL + pgvector**, **FastAPI**, and **OpenTelemetry**.
 
 ## Why not pure RAG?
 
@@ -49,14 +49,44 @@ The dry run does not write to PostgreSQL. Re-running the importer updates its
 SEC records. `python scripts/seed_demo.py --reseed` refreshes demo PDFs but
 preserves SEC-sourced documents and their metrics.
 
+## System architecture
+
+<p align="center">
+  <img src="https://github.com/user-attachments/assets/9137ad31-1ab4-4cff-a4b9-275a84540996" alt="System Architecture Diagram" width="100%" />
+</p>
+
+The system implements an end-to-end financial research workflow:
+1. **Ingestion & Extraction**: Ingests 10-K/10-Q PDFs using table-aware extraction (`pdfplumber`) and imports authoritative GAAP metrics from the SEC Company Facts API.
+2. **Hybrid Storage**: PostgreSQL stores relational document metadata and financial metrics alongside vector embeddings with `pgvector` (HNSW indexing).
+3. **Agent Graph Orchestration (LangGraph)**:
+   - `classify`: Determines intent (narrative, structured metric comparison, or hybrid).
+   - `agent`: ReAct reasoning loop invoking retrieval, metric queries, calculations, and web search fallback tools.
+   - `synthesise`: Generates structured JSON responses with claims, classifications, and source citations.
+   - `verify_grounding`: Validates that every claim is grounded in retrieved facts before returning.
+4. **Full Observability**: OpenTelemetry instrumentation traces requests across FastAPI, SQLAlchemy, HTTPX, and individual LangGraph nodes into Jaeger.
+
 ## Stack
 
-- **LangGraph** — state machine: classify → ReAct agent loop → synthesise
-- **LangChain** — tool definitions, OpenAI embeddings, ReAct agent
+- **LangGraph** — state machine: `classify` → `agent` (ReAct loop) → `synthesise` → `verify_grounding`
+- **LangChain** — tool abstractions, OpenAI & Ollama embeddings, agent execution
 - **PostgreSQL + pgvector** — vector chunks (HNSW index) + structured metrics in the same DB
-- **FastAPI** — async REST API with Pydantic schemas
+- **FastAPI & Pydantic** — asynchronous REST API with strict request/response schemas
+- **OpenTelemetry & Jaeger** — distributed tracing across API routes, database queries, HTTP clients, and graph stages
 - **pdfplumber** — table-aware PDF extraction
 - **Alembic** — database migrations
+
+## Agent Tools
+
+The LangGraph agent leverages 6 specialized tools to execute the hybrid retrieval strategy:
+
+| Tool | Purpose | Source / Mechanism |
+|---|---|---|
+| `retrieve_narrative` | Semantic search for qualitative commentary, risks, and guidance | Hybrid pgvector (HNSW) + PostgreSQL full-text search with Reciprocal Rank Fusion (RRF) |
+| `query_metrics` | Structured numerical time series across quarters and fiscal years | Direct SQL query against typed `financial_metrics` table |
+| `calculate` | Exact mathematical derivations (growth rates, margins, ratios) | Deterministic Python calculation |
+| `list_documents` | Discover ingested filings, reporting periods, and companies | SQL query against `documents` catalogue |
+| `list_metrics` | Discover available metrics and reporting periods for a company | SQL query on available metric names for a ticker |
+| `web_search` | Fallback search when local filings do not cover the requested topic | Live web search (Tavily with DuckDuckGo fallback) |
 
 ## Quick start
 
@@ -285,7 +315,48 @@ events are printed in the terminal:
 uvicorn app.main:app --reload --port 8000
 ```
 
-## Uploading a real PDF
+## Distributed tracing with OpenTelemetry
+
+Tracing is opt-in. Start the API and the local Jaeger viewer with:
+
+```bash
+OTEL_ENABLED=true docker compose --profile observability up --build
+```
+
+For Ollama plus tracing, enable both profiles:
+
+```bash
+LLM_PROVIDER=ollama VECTOR_DIMENSION=768 OTEL_ENABLED=true \
+  docker compose --profile ollama --profile observability up --build
+```
+
+Open <http://localhost:16686> and search for `finance-research-api`. A request
+trace includes FastAPI, SQLAlchemy, outbound HTTPX, and agent graph-node spans.
+The custom spans record stage metadata such as classification, tool names, and
+grounding status; they do not attach the user's question or generated answer.
+
+The OTLP/HTTP exporter uses the standard `OTEL_EXPORTER_OTLP_ENDPOINT` and
+`OTEL_SERVICE_NAME` environment variables. Tracing is disabled by default; to
+send traces to another OTLP-compatible collector, set its endpoint and service
+name in the environment.
+Add `-d` to `up` to detach the terminal; the containers keep running in the
+background. Use `docker compose ps` to check their status.
+
+## API endpoints
+
+Interactive Swagger docs are available at **http://localhost:8000/docs**.
+
+| Method | Endpoint | Description |
+|---|---|---|
+| `POST` | `/research/query` | Submit a financial research question; returns structured JSON answer, citations, and grounding review status |
+| `POST` | `/ingest/upload` | Upload and process a 10-K, 10-Q, or earnings release PDF with metadata |
+| `GET` | `/health` | Basic liveness probe (used for container and load-balancer health checks) |
+| `GET` | `/health/coverage` | Audit ingested tickers, periods, and metrics to identify data gaps before querying |
+| `GET` | `/documents` | List ingested filings with optional `ticker`, `fiscal_year`, and `document_type` filters |
+| `GET` | `/documents/{id}` | Inspect filing metadata, extraction status, and document details |
+| `GET` | `/documents/{id}/chunks` | View extracted text chunks, section headings, and citation labels |
+
+### Uploading a PDF
 
 ```bash
 curl -X POST http://localhost:8000/ingest/upload \
@@ -300,17 +371,20 @@ curl -X POST http://localhost:8000/ingest/upload \
 
 ```
 app/
-  ingestion/      PDF extraction, table-aware chunking, embedding pipeline
-  retrieval/      hybrid text/vector search + typed SQL metric queries
-  agent/          LangGraph graph, 5 LangChain tools
-  api/routes/     POST /ingest/upload, POST /research/query, GET /documents/…
-  database/       SQLAlchemy models, Alembic migrations
+  agent/          LangGraph state graph (classify → agent → synthesise → verify_grounding), 6 tools
+  api/routes/     POST /ingest/upload, POST /research/query, GET /documents, GET /health/coverage
+  database/       SQLAlchemy models, Alembic migrations, session management
+  ingestion/      PDF extraction (pdfplumber), table-aware chunker, SEC Company Facts client, embeddings
+  retrieval/      Hybrid text/vector search (RRF), typed SQL metric queries, evaluation metrics
+  telemetry.py    OpenTelemetry tracing setup (FastAPI, SQLAlchemy, HTTPX, agent nodes)
 scripts/
-  seed_demo.py    Generate and ingest synthetic reports
-  eval_rag.py     Measure retrieval Recall@k and MRR@k
+  seed_demo.py          Generate and ingest synthetic reports (AAPL, MSFT, GOOGL × 4 quarters)
+  import_sec_metrics.py Import authoritative GAAP metrics from SEC Company Facts API
+  eval.py               End-to-end API evaluation harness (accuracy, keywords, tools, no-fabrication)
+  eval_rag.py           Measure narrative retrieval Recall@k and MRR@k
 docs/
-  ai-engineering-guide.md  Guided tour of the architecture and experiments
-tests/            Unit tests for ingestion, retrieval, metrics, and grounding
+  ai-engineering-guide.md  Guided tour of the architecture, design tradeoffs, and experiments
+tests/                  Unit and integration tests for chunking, extraction, grounding, metrics, and telemetry
 ```
 
 ## Learn the AI engineering patterns
@@ -351,17 +425,32 @@ If grounding review fails, the API returns `grounding_status: "unverified"`, a
 safe JSON-formatted `answer`, the rejected JSON answer in `unverified_draft`, and
 specific problems in `grounding_issues`. Do not rely on the rejected draft as factual.
 
-## Running tests
+## Testing and evaluation
+
+### Unit tests
+
+Run the unit test suite covering chunking, extraction, grounding, metrics, and telemetry:
 
 ```bash
 pip install -e ".[dev]"
 pytest
 ```
 
-## Evaluating narrative retrieval
+### End-to-end API evaluation
 
-After applying migrations and ingesting the demo reports, run the labeled
-retrieval benchmark:
+Run the evaluation harness against the running API to test full Q&A accuracy, expected tool calls, required keyword presence, and hallucination resistance:
+
+```bash
+# Ensure API is running: uvicorn app.main:app or docker compose up
+python scripts/eval.py
+
+# Verbose output with custom base URL or fail-fast mode
+python scripts/eval.py --base-url http://localhost:8000 --verbose --fail-fast
+```
+
+### Retrieval benchmark (Recall@k and MRR@k)
+
+After applying migrations and ingesting demo reports or filings, evaluate narrative retrieval ranking:
 
 ```bash
 python -m scripts.eval_rag --k 8
