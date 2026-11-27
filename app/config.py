@@ -70,6 +70,10 @@ class Settings(BaseSettings):
     agent_max_iterations: int = 12
     agent_temperature: float = 0.1
 
+    # ── OpenTelemetry ────────────────────────────────────────────────────────
+    otel_enabled: bool = False
+    otel_service_name: str = "finance-research-api"
+
     # ── Validators ────────────────────────────────────────────────────────────
 
     @field_validator("openai_api_key")

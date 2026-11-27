@@ -11,6 +11,7 @@ import asyncio
 import json
 import re
 import time
+from collections.abc import Awaitable, Callable
 from datetime import date
 from typing import Any, Optional, TypedDict
 
@@ -31,6 +32,7 @@ from app.prompts.system import (
     SYNTHESIS_PROMPT,
     SYSTEM_PROMPT,
 )
+from app.telemetry import tracer
 
 log = structlog.get_logger(__name__)
 
@@ -108,6 +110,31 @@ class AgentState(TypedDict):
     unverified_draft: Optional[str]
     error: Optional[str]
     start_time: float
+
+
+async def _trace_node(
+    name: str,
+    node: Callable[[AgentState], Awaitable[AgentState]],
+    state: AgentState,
+) -> AgentState:
+    with tracer.start_as_current_span(name) as span:
+        result = await node(state)
+        if name == "agent.classify" and result.get("classification"):
+            span.set_attribute("agent.classification", result["classification"])
+        elif name == "agent.execute":
+            tool_calls = result.get("tool_calls_made", [])
+            span.set_attribute("agent.tool_call_count", len(tool_calls))
+            span.set_attribute("agent.tools", tool_calls)
+        elif name == "agent.synthesize" and result.get("answer"):
+            span.set_attribute("agent.answer.length", len(result["answer"]))
+        elif name == "agent.grounding":
+            if result.get("grounding_status"):
+                span.set_attribute("agent.grounding.status", result["grounding_status"])
+            span.set_attribute(
+                "agent.grounding.issue_count",
+                len(result.get("grounding_issues", [])),
+            )
+        return result
 
 
 # ── LLM factory ───────────────────────────────────────────────────────────────
@@ -1112,11 +1139,23 @@ def build_graph(db: AsyncSession) -> Any:
     async def _run_agent(state: AgentState) -> AgentState:
         return await run_agent(state, db)
 
+    async def _classify(state: AgentState) -> AgentState:
+        return await _trace_node("agent.classify", classify_query, state)
+
+    async def _execute_agent(state: AgentState) -> AgentState:
+        return await _trace_node("agent.execute", _run_agent, state)
+
+    async def _synthesise(state: AgentState) -> AgentState:
+        return await _trace_node("agent.synthesize", synthesise, state)
+
+    async def _verify_grounding(state: AgentState) -> AgentState:
+        return await _trace_node("agent.grounding", verify_grounding, state)
+
     builder = StateGraph(AgentState)
-    builder.add_node("classify", classify_query)
-    builder.add_node("agent", _run_agent)
-    builder.add_node("synthesise", synthesise)
-    builder.add_node("verify_grounding", verify_grounding)
+    builder.add_node("classify", _classify)
+    builder.add_node("agent", _execute_agent)
+    builder.add_node("synthesise", _synthesise)
+    builder.add_node("verify_grounding", _verify_grounding)
 
     builder.add_edge(START, "classify")
     builder.add_edge("classify", "agent")

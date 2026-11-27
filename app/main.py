@@ -9,26 +9,23 @@ Interactive docs at: http://localhost:8000/docs
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import sys
 import time
 from contextlib import asynccontextmanager
 from uuid import uuid4
 
-import asyncio
-
 import structlog
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from sqlalchemy import text
-
-from sqlalchemy import select, func
+from sqlalchemy import func, select, text
 
 from app.api.routes import documents, ingest, research
 from app.config import settings
-from app.database.session import engine, AsyncSessionLocal
-
+from app.database.session import AsyncSessionLocal, engine
+from app.telemetry import configure_telemetry, shutdown_telemetry
 
 # ── Logging ───────────────────────────────────────────────────────────────────
 
@@ -69,21 +66,29 @@ log = structlog.get_logger(__name__)
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Startup: verify DB connectivity. Shutdown: dispose connection pool."""
-    log.info(
-        "app_starting",
-        provider=settings.llm_provider,
-        model=settings.ollama_model if settings.llm_provider == "ollama" else settings.openai_model,
-    )
+    try:
+        log.info(
+            "app_starting",
+            provider=settings.llm_provider,
+            model=(
+                settings.ollama_model
+                if settings.llm_provider == "ollama"
+                else settings.openai_model
+            ),
+        )
 
-    async with engine.connect() as conn:
-        await conn.execute(text("SELECT 1"))
-        await conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
-        log.info("database_ok")
+        async with engine.connect() as conn:
+            await conn.execute(text("SELECT 1"))
+            await conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
+            log.info("database_ok")
 
-    yield
-
-    log.info("app_stopping")
-    await engine.dispose()
+        yield
+    finally:
+        log.info("app_stopping")
+        try:
+            shutdown_telemetry(app, _telemetry_provider)
+        finally:
+            await engine.dispose()
 
 
 # ── App ───────────────────────────────────────────────────────────────────────
@@ -244,3 +249,6 @@ async def coverage():
         "total_documents": len(documents),
         "gaps": gaps,
     }
+
+
+_telemetry_provider = configure_telemetry(app, engine)

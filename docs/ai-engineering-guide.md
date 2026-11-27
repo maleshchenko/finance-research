@@ -15,6 +15,7 @@ tradeoffs so you can inspect, test, and change them.
 | Retrieval | [Vector store](../app/retrieval/vector_store.py), [database models](../app/database/models.py) | Metadata filters, vector and full-text candidate generation, rank fusion, provenance |
 | Grounding | [Prompts](../app/prompts/system.py), [grounding tests](../tests/test_grounding.py) | A grounded draft is checked against supplied evidence and revised once; an LLM evaluator is a safeguard, not a proof |
 | Evaluation | [Retrieval benchmark](../scripts/eval_rag.py), [API eval harness](../scripts/eval.py), [retrieval metrics](../app/retrieval/evaluation.py) | Retrieval ranking and end-to-end answer behavior are separate evaluation problems |
+| Observability | [Telemetry setup](../app/telemetry.py), [agent graph](../app/agent/graph.py) | Distributed traces connect API, database, outbound HTTP, and graph stages without recording prompt contents |
 
 ## Trace one request
 
@@ -69,6 +70,16 @@ python -m scripts.eval_rag --k 8
 ```
 
 Inspect API contracts and responses at <http://localhost:8000/docs>.
+
+To inspect distributed traces, start the optional local collector/viewer:
+
+```bash
+OTEL_ENABLED=true docker compose --profile observability up --build
+```
+
+Open <http://localhost:16686> and search for `finance-research-api`. Compare
+the graph-node spans with SQLAlchemy and outbound HTTP spans to see where a
+research request spends time. Tracing is disabled unless `OTEL_ENABLED=true`.
 
 The benchmark reports Recall@k and MRR@k for a small set of evidence-labeled
 queries. Its labels are based on expected phrases in the synthetic demo corpus;
